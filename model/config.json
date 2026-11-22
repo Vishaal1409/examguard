@@ -1,0 +1,6 @@
+{
+  "threshold_medium": 0.7,
+  "threshold_high": 0.85,
+  "min_words": 8,
+  "max_seq_len": 128
+}

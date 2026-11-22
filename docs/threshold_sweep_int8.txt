@@ -1,0 +1,8 @@
+INT8 threshold sweep on synthetic exam-style answers (copy pairs 7, independent same-topic 77, partial overlap 18, unrelated 75)
+0.60 | copies 7/7 | independent 27/77 | overlap(13) 5/18 | unrelated 0/75
+0.65 | copies 7/7 | independent 13/77 | overlap(13) 3/18 | unrelated 0/75
+0.70 | copies 7/7 | independent 6/77 | overlap(13) 3/18 | unrelated 0/75
+0.75 | copies 7/7 | independent 2/77 | overlap(13) 1/18 | unrelated 0/75
+0.80 | copies 3/7 | independent 0/77 | overlap(13) 0/18 | unrelated 0/75
+0.85 | copies 3/7 | independent 0/77 | overlap(13) 0/18 | unrelated 0/75
+Chosen: medium 0.70, high 0.85. Scores are similarity, not proof of cheating. INT8 scores vary about +/-0.02 with batch composition.

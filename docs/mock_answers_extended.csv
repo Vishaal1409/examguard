@@ -1,0 +1,27 @@
+id,answer,role,q,fam
+1,"Overfitting happens when a model learns the training data too closely, including noise, so it performs well on training data but poorly on new unseen data. It can be reduced by using more data, regularization, dropout, or early stopping.",copyfam,Q1,f1
+2,"When a model memorizes the training data and its noise instead of learning general patterns, it is overfitting. It does great on training data but badly on unseen data. We can reduce it with more training data, regularization, dropout and early stopping.",copyfam,Q1,f1
+3,"Overfitting is when a machine learning model fits the training set so tightly that it also captures random noise, which hurts its accuracy on new data. To lessen it, one can gather more data, apply regularization, use dropout, or stop training early.",copyfam,Q1,f1
+4,"A model overfits when it becomes too complex for the data. Techniques like cross-validation, pruning decision trees, and simplifying the model architecture help to prevent this problem.",indep,Q1,
+5,"Underfitting is the opposite problem, where a model is too simple to capture the pattern in the data. It gives poor results on both training and test sets, and can be fixed by using a more complex model.",indep,Q1,
+6,The mitochondria is the organelle that produces most of the cell's energy in the form of ATP through cellular respiration.,unrelated,Q1,
+7,"A relational database stores data in tables made of rows and columns, and SQL is used to query and manage that data.",unrelated,Q1,
+8,Gradient descent is an optimization algorithm that updates model weights step by step in the direction that reduces the loss function. The learning rate controls the size of each step.,unrelated,Q1,
+9,Overfitting is when training accuracy is high but test accuracy is low.,indep,Q1,
+10,Model memorizes data.,unrelated,Q1,
+11,Not sure about this.,unrelated,Q1,
+12,Use dropout.,unrelated,Q1,
+13,"Regularization methods such as L1 and L2 add a penalty term to the loss function that discourages large weights, which keeps the model simpler and reduces overfitting. Dropout and early stopping also help.",overlap,Q1,
+14,"Photosynthesis is the process by which green plants use sunlight, water and carbon dioxide to produce glucose and oxygen.",unrelated,Q1,
+15,The French Revolution began in 1789 and led to the end of the monarchy and the rise of new political ideas about citizenship and rights.,unrelated,Q1,
+16,"In machine learning, a model overfits if it learns noise from the training set and fails to generalise to new examples. Collecting more data, using regularisation, dropout layers and early stopping are common ways to reduce it.",copyfam,Q1,f1
+17,"In my understanding, overfitting is when the model becomes too specialised on the examples it was trained with. It has very low error during training but the error shoots up on the validation set, which shows it has not really learned the underlying rule.",indep,Q1,
+18,"An overfitted model has high variance. For example, a decision tree grown to full depth can classify every training sample correctly but will make many mistakes on test samples because it is sensitive to small changes in the data.",indep,Q1,
+19,Overfitting is a common problem in neural networks with too many parameters compared to the number of training examples. We can detect it when the validation loss starts increasing while the training loss keeps decreasing.,indep,Q1,
+20,"If a student only memorises the answers to past papers, they will fail when the questions change. In the same way an overfit model memorises its training examples and cannot handle new inputs.",indep,Q1,
+21,"To avoid overfitting I would split the data into training, validation and test sets and use k-fold cross-validation, and I would also try data augmentation to make the dataset more varied.",indep,Q1,
+22,"Overfitting means the learned function follows the noise in the sample rather than the true relationship between the inputs and outputs, so predictions on fresh data are unreliable. Simpler models with fewer features usually generalise better.",indep,Q1,
+23,A primary key is a column or a set of columns that uniquely identifies each row in a table. It cannot contain NULL values and no two rows can share the same value.,copyfam,Q2,f2
+24,"A primary key is a field, or combination of fields, which uniquely identifies every record in a table. It must not be NULL and two records cannot have the same key value.",copyfam,Q2,f2
+25,"The primary key of a table is used to link it with other tables through foreign keys. For example, the student ID in a students table can be referenced by the enrolment table.",indep,Q2,
+26,"Primary keys are usually indexed automatically, which makes searching for a row by its key very fast. Common choices are auto-incrementing integers or UUIDs.",indep,Q2,
