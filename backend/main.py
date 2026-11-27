@@ -2,41 +2,52 @@ import hashlib
 import itertools
 import json
 import os
-import tempfile
+from collections import Counter
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
-import cv2
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy.orm import Session
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy.orm import Session, selectinload
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from auth import create_token, get_current_user, hash_password, verify_password
 from database import Base, engine, get_db
 from models import AnalysisSession, Event, User
-from schemas import (Credentials, TextAnalysisOut, TextRequest, TokenOut, VideoAnalysisOut)
+from schemas import (CameraRequest, CameraSessionOut, Credentials, EventOut, ReviewUpdate,
+                     SessionDetail, SessionItem, TextAnalysisOut, TextRequest, TokenOut)
 
-# ---------- limits (from the API contract) ----------
-ALLOWED_EXT = {".mp4", ".webm", ".mov"}
-MAX_VIDEO_BYTES = 30 * 1024 * 1024    # 30 MB
-MAX_VIDEO_SECONDS = 60
-MIN_WORDS = 8                          # shorter answers are skipped in text analysis
+MIN_WORDS = 8
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    Base.metadata.create_all(bind=engine)   # create tables on startup if they do not exist
+    Base.metadata.create_all(bind=engine)
     yield
 
 
-app = FastAPI(title="ExamGuard API", version="0.1.0-dummy", lifespan=lifespan)
+app = FastAPI(title="ExamGuard API", version="0.2.0-lite", lifespan=lifespan)
 
+# ---------- CORS (only matters when the frontend runs on another origin, e.g. local dev) ----------
+ALLOWED_ORIGINS = [
+    "http://localhost:3000", "http://127.0.0.1:3000",
+    "http://localhost:5500", "http://127.0.0.1:5500",
+    "http://localhost:8000", "http://127.0.0.1:8000",
+    "https://examguard-2i1t.onrender.com",
+]
+extra = os.getenv("EXTRA_ORIGINS")          # optional, comma separated
+if extra:
+    ALLOWED_ORIGINS += [o.strip() for o in extra.split(",") if o.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_credentials=True,
+                   allow_methods=["*"], allow_headers=["*"])
 
-# ---------- consistent error format: {error, detail} ----------
+# ---------- consistent error format ----------
 ERROR_NAMES = {400: "bad_request", 401: "unauthorized", 403: "forbidden", 404: "not_found",
                409: "conflict", 413: "file_too_large", 415: "unsupported_media_type", 422: "invalid_input"}
 
@@ -84,55 +95,34 @@ def register(body: Credentials, db: Session = Depends(get_db)):
 @app.post("/login", response_model=TokenOut, tags=["auth"])
 def login(body: Credentials, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == body.email.strip().lower()).first()
-    # same message for "no such user" and "wrong password" so attackers cannot probe for emails
     if user is None or not verify_password(body.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Incorrect email or password.")
     return TokenOut(access_token=create_token(user.id))
 
 
-# ---------- video helpers ----------
-def video_duration_s(path: str) -> Optional[float]:
-    """Return clip length in seconds, or None if OpenCV cannot read the file."""
-    cap = cv2.VideoCapture(path)
-    if not cap.isOpened():
-        return None
-    fps = cap.get(cv2.CAP_PROP_FPS) or 0
-    frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
-    if fps > 0 and frames > 0:
-        cap.release()
-        return frames / fps
-    # some webm files have no frame count: count frames by reading (stop early if too long)
-    n = 0
-    while cap.grab():
-        n += 1
-        if fps > 0 and n / fps > MAX_VIDEO_SECONDS + 1:
-            break
-    cap.release()
-    return (n / fps) if (fps > 0 and n > 0) else None
-
-
-async def save_upload_to_temp(file: UploadFile) -> str:
-    """Stream the upload to a temp file, enforcing the size limit while reading."""
-    suffix = Path(file.filename or "").suffix.lower()
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-    size = 0
+# ---------- helpers ----------
+def loads(s):
     try:
-        while chunk := await file.read(1024 * 1024):
-            size += len(chunk)
-            if size > MAX_VIDEO_BYTES:
-                raise HTTPException(status_code=413, detail="Video is larger than 30 MB. Please upload a shorter clip.")
-            tmp.write(chunk)
-    except Exception:
-        tmp.close()
-        os.remove(tmp.name)
-        raise
-    tmp.close()
-    return tmp.name
+        return json.loads(s) if s else {}
+    except ValueError:
+        return {}
+
+
+def event_out(e: Event) -> dict:
+    return {"id": e.id, "kind": e.kind, "label": e.label, "start_s": e.start_s, "end_s": e.end_s,
+            "score": e.score, "review_status": e.review_status or "pending", "detail": loads(e.detail_json)}
+
+
+def session_item(s: AnalysisSession) -> dict:
+    rc = Counter((e.review_status or "pending") for e in s.events)
+    return {"id": s.id, "kind": s.kind, "title": s.title, "created_at": s.created_at,
+            "n_events": len(s.events),
+            "review_counts": {k: rc.get(k, 0) for k in ("pending", "confirmed", "dismissed")},
+            "summary": loads(s.summary_json)}
 
 
 def merge_events(timeline: List[dict], min_len_s: int = 2):
-    """Merge consecutive seconds with the same non-normal label into events.
-    This is REAL logic we will reuse on Day 2 with the real model's timeline."""
+    """Merge consecutive seconds with the same non-normal label into events (reused from Day 1)."""
     events, cur = [], None
     for p in timeline + [{"t": None, "label": "normal", "confidence": 0.0}]:   # sentinel flushes the last run
         if cur and p["label"] == cur["label"] and p["t"] == cur["last_t"] + 1:
@@ -150,64 +140,45 @@ def merge_events(timeline: List[dict], min_len_s: int = 2):
     return events
 
 
-def fake_timeline(duration_s: float) -> List[dict]:
-    """DUMMY: pretend a model looked at 1 frame per second. Replaced by the real model on Day 2."""
-    n = max(int(duration_s), 1)
-    tl = []
-    for t in range(n):
-        label, conf = "normal", 0.93
-        if 0.25 * n <= t < 0.25 * n + 3:
-            label, conf = "looking_sideways", 0.88
-        elif 0.70 * n <= t < 0.70 * n + 3:
-            label, conf = "phone_use", 0.91
-        tl.append({"t": t, "label": label, "confidence": conf})
-    return tl
+# ---------- camera check ----------
+@app.post("/camera-sessions", response_model=CameraSessionOut, tags=["camera"])
+def camera_session(body: CameraRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    by_t = {d.t: d for d in body.detections}          # duplicate seconds: last one wins
+    dets = [by_t[t] for t in sorted(by_t)]
+
+    phone_tl = [{"t": d.t, "label": "phone_detected" if d.phone else "normal",
+                 "confidence": d.phone_score if d.phone else 0.0} for d in dets]
+    multi_tl = [{"t": d.t, "label": "multiple_people" if d.persons >= 2 else "normal",
+                 "confidence": 0.9} for d in dets]     # count based, so a fixed confidence
+
+    events = merge_events(phone_tl) + merge_events(multi_tl)
+    for e in events:                                   # camera risk depends on duration, not confidence
+        e["risk"] = "high" if (e["end_s"] - e["start_s"]) >= 5 else "medium"
+    events.sort(key=lambda e: e["start_s"])
+
+    summary = {"n_events": len(events),
+               "phone_seconds": sum(1 for d in dets if d.phone),
+               "multi_person_seconds": sum(1 for d in dets if d.persons >= 2)}
+    duration = body.duration_s if body.duration_s is not None else dets[-1].t + 1
+
+    sess = AnalysisSession(user_id=user.id, kind="camera", title=body.title or "Camera check",
+                           summary_json=json.dumps({**summary, "duration_s": round(duration, 1)}))
+    db.add(sess)
+    db.flush()
+    rows = []
+    for e in events:
+        row = Event(session_id=sess.id, kind="camera", label=e["label"], start_s=e["start_s"],
+                    end_s=e["end_s"], score=e["confidence"], detail_json=json.dumps({"risk": e["risk"]}))
+        db.add(row)
+        rows.append((row, e))
+    db.flush()                                         # gives every row its id
+    out = [{"id": r.id, **e} for r, e in rows]
+    db.commit()
+    return {"session_id": sess.id, "events": out, "summary": summary}
 
 
-# ---------- analyze video (dummy model) ----------
-@app.post("/analyze-video", response_model=VideoAnalysisOut, tags=["video"])
-async def analyze_video(file: UploadFile = File(...), user: User = Depends(get_current_user),
-                        db: Session = Depends(get_db)):
-    ext = Path(file.filename or "").suffix.lower()
-    if ext not in ALLOWED_EXT:
-        raise HTTPException(status_code=415, detail="Unsupported file type. Upload an mp4, webm or mov video.")
-    path = None
-    try:
-        path = await save_upload_to_temp(file)
-        duration = video_duration_s(path)
-        if duration is None:
-            raise HTTPException(status_code=422, detail="Could not read this video. The file may be corrupt.")
-        if duration > MAX_VIDEO_SECONDS:
-            raise HTTPException(status_code=422, detail=f"Video is longer than {MAX_VIDEO_SECONDS} seconds.")
-
-        timeline = fake_timeline(duration)
-        events = merge_events(timeline)
-        normal_pct = round(100 * sum(p["label"] == "normal" for p in timeline) / len(timeline), 1)
-        summary = {"normal_pct": normal_pct, "n_events": len(events)}
-
-        # save ONLY labels and timestamps, never the video (privacy promise)
-        sess = AnalysisSession(user_id=user.id, kind="video", title=file.filename,
-                               summary_json=json.dumps({**summary, "duration_s": round(duration, 1)}))
-        db.add(sess)
-        db.flush()
-        rows = []
-        for e in events:
-            row = Event(session_id=sess.id, kind="video", label=e["label"], start_s=e["start_s"],
-                        end_s=e["end_s"], score=e["confidence"], detail_json=json.dumps({"risk": e["risk"]}))
-            db.add(row)
-            rows.append((row, e))
-        db.commit()
-        out_events = [{"id": r.id, **e} for r, e in rows]
-        return {"session_id": sess.id, "duration_s": round(duration, 1), "frames_analyzed": len(timeline),
-                "timeline": timeline, "events": out_events, "summary": summary}
-    finally:
-        if path and os.path.exists(path):
-            os.remove(path)          # always delete the uploaded video
-
-
-# ---------- analyze text (dummy model) ----------
+# ---------- text (still dummy until Tuesday) ----------
 def fake_similarity(a: str, b: str) -> float:
-    """DUMMY: a repeatable pseudo-score between 0.30 and 0.95. Replaced by MiniLM on Day 2."""
     h = hashlib.md5("|".join(sorted([a, b])).encode()).hexdigest()
     return round(0.30 + (int(h[:6], 16) / 0xFFFFFF) * 0.65, 3)
 
@@ -224,7 +195,6 @@ def analyze_text(body: TextRequest, user: User = Depends(get_current_user), db: 
     if len(usable) < 2:
         raise HTTPException(status_code=422,
                             detail=f"Need at least 2 answers with {MIN_WORDS}+ words. Short answers are skipped.")
-
     pairs = []
     for a, b in itertools.combinations(usable, 2):
         sim = fake_similarity(a.answer, b.answer)
@@ -233,8 +203,7 @@ def analyze_text(body: TextRequest, user: User = Depends(get_current_user), db: 
                       "matches": [{"a_sentence": a.answer.split(".")[0].strip(),
                                    "b_sentence": b.answer.split(".")[0].strip(), "score": sim}]})
     pairs.sort(key=lambda p: p["similarity"], reverse=True)
-    pairs = pairs[:20]       # keep the response small
-
+    pairs = pairs[:20]
     sess = AnalysisSession(user_id=user.id, kind="text", title=body.title or "Text analysis",
                            summary_json=json.dumps({"n_answers": len(usable), "n_skipped": len(skipped)}))
     db.add(sess)
@@ -245,3 +214,60 @@ def analyze_text(body: TextRequest, user: User = Depends(get_current_user), db: 
                                              "risk": p["risk"]})))
     db.commit()
     return {"session_id": sess.id, "pairs": pairs, "skipped": [s.student_id for s in skipped]}
+
+
+# ---------- history ----------
+@app.get("/sessions", response_model=List[SessionItem], tags=["history"])
+def list_sessions(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = (db.query(AnalysisSession).options(selectinload(AnalysisSession.events))
+            .filter(AnalysisSession.user_id == user.id)
+            .order_by(AnalysisSession.created_at.desc(), AnalysisSession.id.desc()).all())
+    return [session_item(s) for s in rows]
+
+
+@app.get("/sessions/{session_id}", response_model=SessionDetail, tags=["history"])
+def get_session(session_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = (db.query(AnalysisSession).options(selectinload(AnalysisSession.events))
+         .filter(AnalysisSession.id == session_id, AnalysisSession.user_id == user.id).first())
+    if s is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return {**session_item(s), "events": [event_out(e) for e in sorted(s.events, key=lambda e: e.id)]}
+
+
+# ---------- review ----------
+@app.patch("/events/{event_id}", response_model=EventOut, tags=["history"])
+def review_event(event_id: int, body: ReviewUpdate, user: User = Depends(get_current_user),
+                 db: Session = Depends(get_db)):
+    e = (db.query(Event).join(AnalysisSession, Event.session_id == AnalysisSession.id)
+         .filter(Event.id == event_id, AnalysisSession.user_id == user.id).first())   # ownership check
+    if e is None:
+        raise HTTPException(status_code=404, detail="Event not found.")
+    e.review_status = body.review_status
+    db.commit()
+    db.refresh(e)
+    return event_out(e)
+
+
+# ---------- dashboard ----------
+@app.get("/stats", tags=["history"])
+def stats(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    sessions = db.query(AnalysisSession).filter(AnalysisSession.user_id == user.id).all()
+    events = (db.query(Event).join(AnalysisSession, Event.session_id == AnalysisSession.id)
+              .filter(AnalysisSession.user_id == user.id).all())
+    today = datetime.now(timezone.utc).date()
+    per_day = Counter(s.created_at.date() for s in sessions if s.created_at)
+    return {
+        "totals": {"sessions": len(sessions), "events": len(events),
+                   "by_kind": dict(Counter(s.kind for s in sessions))},
+        "by_label": dict(Counter(e.label for e in events)),
+        "by_risk": dict(Counter(loads(e.detail_json).get("risk", "unknown") for e in events)),
+        "by_review": dict(Counter((e.review_status or "pending") for e in events)),
+        "sessions_per_day": [{"date": str(d), "sessions": per_day.get(d, 0)}
+                             for d in (today - timedelta(days=i) for i in range(13, -1, -1))],
+    }
+
+
+# ---------- frontend (MUST stay last, after every API route) ----------
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+if FRONTEND_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")

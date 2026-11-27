@@ -1,7 +1,9 @@
-from typing import List, Optional
+from datetime import datetime
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
+# ---- auth ----
 class Credentials(BaseModel):
     email: str = Field(min_length=5, max_length=120)
     password: str = Field(min_length=8, max_length=64)   # bcrypt only uses the first 72 bytes
@@ -12,14 +14,21 @@ class TokenOut(BaseModel):
     token_type: str = "bearer"
 
 
-# ---- video ----
-class TimelinePoint(BaseModel):
-    t: int
-    label: str
-    confidence: float
+# ---- camera check (browser sends numbers only) ----
+class Detection(BaseModel):
+    t: int = Field(ge=0)
+    phone: bool
+    phone_score: float = Field(default=0.0, ge=0, le=1)
+    persons: int = Field(ge=0)
 
 
-class VideoEvent(BaseModel):
+class CameraRequest(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=120)
+    duration_s: Optional[float] = Field(default=None, ge=0)
+    detections: List[Detection] = Field(min_length=1, max_length=600)
+
+
+class CameraEvent(BaseModel):
     id: int
     label: str
     start_s: float
@@ -28,21 +37,49 @@ class VideoEvent(BaseModel):
     risk: str
 
 
-class VideoSummary(BaseModel):
-    normal_pct: float
+class CameraSummary(BaseModel):
     n_events: int
+    phone_seconds: int
+    multi_person_seconds: int
 
 
-class VideoAnalysisOut(BaseModel):
+class CameraSessionOut(BaseModel):
     session_id: int
-    duration_s: float
-    frames_analyzed: int
-    timeline: List[TimelinePoint]
-    events: List[VideoEvent]
-    summary: VideoSummary
+    events: List[CameraEvent]
+    summary: CameraSummary
 
 
-# ---- text ----
+# ---- history / review / stats ----
+class EventOut(BaseModel):
+    id: int
+    kind: str
+    label: Optional[str] = None
+    start_s: Optional[float] = None
+    end_s: Optional[float] = None
+    score: Optional[float] = None
+    review_status: str
+    detail: Dict[str, Any]
+
+
+class SessionItem(BaseModel):
+    id: int
+    kind: str
+    title: Optional[str] = None
+    created_at: datetime
+    n_events: int
+    review_counts: Dict[str, int]
+    summary: Dict[str, Any]
+
+
+class SessionDetail(SessionItem):
+    events: List[EventOut]
+
+
+class ReviewUpdate(BaseModel):
+    review_status: Literal["confirmed", "dismissed", "pending"]
+
+
+# ---- text analysis ----
 class Submission(BaseModel):
     student_id: str = Field(min_length=1, max_length=50)
     answer: str = Field(max_length=3000)
