@@ -2,6 +2,7 @@ import hashlib
 import itertools
 import json
 import os
+import time
 from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -22,8 +23,9 @@ from database import Base, engine, get_db
 from models import AnalysisSession, Event, User
 from schemas import (CameraRequest, CameraSessionOut, Credentials, EventOut, ReviewUpdate,
                      SessionDetail, SessionItem, TextAnalysisOut, TextRequest, TokenOut)
+from similarity import engine_singleton
 
-MIN_WORDS = 8
+MIN_WORDS = engine_singleton.min_words
 
 
 @asynccontextmanager
@@ -46,6 +48,13 @@ if extra:
     ALLOWED_ORIGINS += [o.strip() for o in extra.split(",") if o.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
+@app.middleware("http")
+async def log_request_duration(request: Request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = (time.perf_counter() - start) * 1000
+    print(f"{request.method} {request.url.path} -> {response.status_code} ({duration_ms:.1f} ms)")
+    return response
 
 # ---------- consistent error format ----------
 ERROR_NAMES = {400: "bad_request", 401: "unauthorized", 403: "forbidden", 404: "not_found",
@@ -74,7 +83,12 @@ async def unexpected_error_handler(request: Request, exc: Exception):
 # ---------- health ----------
 @app.get("/health", tags=["system"])
 def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "model_loaded": engine_singleton.model_loaded,
+        "model_version": engine_singleton.model_version,
+        "backend": engine_singleton.active_backend,
+    }
 
 
 # ---------- auth ----------
@@ -189,31 +203,36 @@ def risk_level(sim: float) -> str:
 
 @app.post("/analyze-text", response_model=TextAnalysisOut, tags=["text"])
 def analyze_text(body: TextRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    usable, skipped = [], []
-    for s in body.submissions:
-        (usable if len(s.answer.split()) >= MIN_WORDS else skipped).append(s)
-    if len(usable) < 2:
-        raise HTTPException(status_code=422,
-                            detail=f"Need at least 2 answers with {MIN_WORDS}+ words. Short answers are skipped.")
-    pairs = []
-    for a, b in itertools.combinations(usable, 2):
-        sim = fake_similarity(a.answer, b.answer)
-        pairs.append({"student_a": a.student_id, "student_b": b.student_id, "similarity": sim,
-                      "risk": risk_level(sim),
-                      "matches": [{"a_sentence": a.answer.split(".")[0].strip(),
-                                   "b_sentence": b.answer.split(".")[0].strip(), "score": sim}]})
-    pairs.sort(key=lambda p: p["similarity"], reverse=True)
-    pairs = pairs[:20]
-    sess = AnalysisSession(user_id=user.id, kind="text", title=body.title or "Text analysis",
-                           summary_json=json.dumps({"n_answers": len(usable), "n_skipped": len(skipped)}))
+    pairs, skipped = engine_singleton.score_submissions([(s.student_id, s.answer) for s in body.submissions])
+    usable_count = len(body.submissions) - len(skipped)
+    if usable_count < 2:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Need at least 2 answers with {engine_singleton.min_words}+ words. Short answers are skipped.",
+        )
+
+    sess = AnalysisSession(
+        user_id=user.id,
+        kind="text",
+        title=body.title or "Text analysis",
+        summary_json=json.dumps({"n_answers": usable_count, "n_skipped": len(skipped)}),
+    )
     db.add(sess)
     db.flush()
     for p in pairs:
-        db.add(Event(session_id=sess.id, kind="text", label="similar_pair", score=p["similarity"],
-                     detail_json=json.dumps({"student_a": p["student_a"], "student_b": p["student_b"],
-                                             "risk": p["risk"]})))
+        db.add(Event(
+            session_id=sess.id,
+            kind="text",
+            label="similar_pair",
+            score=p["similarity"],
+            detail_json=json.dumps({
+                "student_a": p["student_a"],
+                "student_b": p["student_b"],
+                "risk": p["risk"],
+            }),
+        ))
     db.commit()
-    return {"session_id": sess.id, "pairs": pairs, "skipped": [s.student_id for s in skipped]}
+    return {"session_id": sess.id, "pairs": pairs, "skipped": skipped}
 
 
 # ---------- history ----------
