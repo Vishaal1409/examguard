@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -10,7 +11,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 MODEL_DIR = Path(__file__).resolve().parent.parent / "model"
 CONFIG_PATH = MODEL_DIR / "config.json"
-ONNX_PATH = MODEL_DIR / "model.onnx"
+ONNX_PATH = MODEL_DIR / os.getenv("EXAMGUARD_MODEL", "model_int8.onnx")
 
 
 def clean_text(text: str) -> str:
@@ -31,7 +32,7 @@ class SimilarityEngine:
         self.min_words = 8
         self.threshold_medium = 0.70
         self.threshold_high = 0.85
-        self._onnx_session = None
+        self._scorer = None
         self._fastembed_model = None
         self._load_config_and_model()
 
@@ -48,9 +49,11 @@ class SimilarityEngine:
 
         if self.requested_backend == "trained" and ONNX_PATH.exists():
             try:
-                import onnxruntime as ort
+                if str(MODEL_DIR) not in sys.path:
+                    sys.path.insert(0, str(MODEL_DIR))
+                import score_pairs  # model/score_pairs.py: tokenizer + ONNX session, same preprocessing as training
 
-                self._onnx_session = ort.InferenceSession(str(ONNX_PATH), providers=["CPUExecutionProvider"])
+                self._scorer = score_pairs
                 self.active_backend = "trained"
                 self.model_loaded = True
                 self.model_version = f"onnx:{self.model_version}"
@@ -75,6 +78,8 @@ class SimilarityEngine:
         self.model_version = "tfidf-fallback"
 
     def _embed_texts(self, texts: List[str]) -> Tuple[Any, Optional[TfidfVectorizer]]:
+        if self.active_backend == "trained" and self._scorer is not None:
+            return np.asarray(self._scorer.embed(texts), dtype=np.float32), None
         if self.active_backend == "pretrained" and self._fastembed_model is not None:
             embs = np.array(list(self._fastembed_model.embed(texts)), dtype=np.float32)
             norms = np.linalg.norm(embs, axis=1, keepdims=True)
@@ -101,7 +106,16 @@ class SimilarityEngine:
             return []
 
         matches: List[Dict[str, Any]] = []
-        if self.active_backend == "pretrained" and self._fastembed_model is not None:
+        if self.active_backend == "trained" and self._scorer is not None:
+            a_emb = np.asarray(self._scorer.embed(a_sents), dtype=np.float32)
+            b_emb = np.asarray(self._scorer.embed(b_sents), dtype=np.float32)
+            sim_mat = a_emb @ b_emb.T
+            for idx_a, sa in enumerate(a_sents):
+                best_j = int(np.argmax(sim_mat[idx_a]))
+                best_s = round(float(sim_mat[idx_a][best_j]), 3)
+                if best_s >= 0.55:
+                    matches.append({"a_sentence": sa, "b_sentence": b_sents[best_j], "score": best_s})
+        elif self.active_backend == "pretrained" and self._fastembed_model is not None:
             a_emb = np.array(list(self._fastembed_model.embed(a_sents)), dtype=np.float32)
             b_emb = np.array(list(self._fastembed_model.embed(b_sents)), dtype=np.float32)
             a_emb /= np.clip(np.linalg.norm(a_emb, axis=1, keepdims=True), 1e-8, None)
@@ -155,22 +169,24 @@ class SimilarityEngine:
         texts = [ans for _, ans in usable]
         mat_or_embs, vec = self._embed_texts(texts)
 
-        scored_pairs: List[Dict[str, Any]] = []
         n = len(usable)
-        for i in range(n):
-            for j in range(i + 1, n):
-                sim = self._pair_cosine(mat_or_embs, i, j)
-                matches = self._sentence_matches(usable[i][1], usable[j][1], vec, sim)
-                scored_pairs.append({
-                    "student_a": usable[i][0],
-                    "student_b": usable[j][0],
-                    "similarity": sim,
-                    "risk": self.risk_for(sim),
-                    "matches": matches,
-                })
+        candidates = [
+            (self._pair_cosine(mat_or_embs, i, j), i, j)
+            for i in range(n) for j in range(i + 1, n)
+        ]
+        candidates.sort(key=lambda c: c[0], reverse=True)
 
-        scored_pairs.sort(key=lambda p: p["similarity"], reverse=True)
-        return scored_pairs[:20], skipped
+        scored_pairs: List[Dict[str, Any]] = []
+        for sim, i, j in candidates[:20]:  # sentence matching only for the top 20 pairs
+            matches = self._sentence_matches(usable[i][1], usable[j][1], vec, sim)
+            scored_pairs.append({
+                "student_a": usable[i][0],
+                "student_b": usable[j][0],
+                "similarity": sim,
+                "risk": self.risk_for(sim),
+                "matches": matches,
+            })
+        return scored_pairs, skipped
 
 
 engine_singleton = SimilarityEngine()

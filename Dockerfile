@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir -r backend/requirements.txt
 
 COPY --chown=user backend/ ./backend/
 COPY --chown=user frontend/ ./frontend/
+COPY --chown=user model/ ./model/
 
 WORKDIR /app/backend
 EXPOSE 7860

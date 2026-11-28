@@ -5,3 +5,5 @@ bcrypt==5.0.0
 PyJWT==2.7.0
 numpy
 scikit-learn
+onnxruntime
+tokenizers
